@@ -23,6 +23,7 @@ struct Todo {
     remind_before: i32, remind_method: String, priority: String, kind: String,
     completed_at: Option<u64>, last_reminded_at: Option<u64>,
     #[serde(default = "default_duration")] duration_minutes: u32,
+    #[serde(default)] reminder_minute: Option<u16>,
     #[serde(default)] remind_offsets: Vec<u32>,
     #[serde(default)] reminded_offsets: Vec<u32>,
     #[serde(default)] remind_at: Option<u64>,
@@ -34,7 +35,7 @@ struct TodoInput {
     title: String, memo: String, due_at: Option<u64>, time_specified: bool, repeat: String,
     repeat_until: Option<u64>, remind_before: i32, remind_method: String,
     priority: String, kind: String,
-    duration_minutes: u32, remind_offsets: Vec<u32>, remind_at: Option<u64>,
+    duration_minutes: u32, reminder_minute: Option<u16>, remind_offsets: Vec<u32>, remind_at: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -229,7 +230,7 @@ fn validate_todo_input(input: &TodoInput) -> Result<(), String> {
        !["low","normal","high"].contains(&input.priority.as_str()) ||
        input.duration_minutes > 10_080 ||
        input.remind_offsets.iter().any(|value| ![1440, 2880, 4320, 10080].contains(value)) { return Err("待办选项无效".into()); }
-    if !input.remind_offsets.is_empty() && (input.due_at.is_none() || !input.time_specified) { return Err("设置提醒需要日期和时间".into()); }
+    if !input.remind_offsets.is_empty() && (input.due_at.is_none() || input.reminder_minute.is_none_or(|m| m >= 1440)) { return Err("设置提醒需要日期和时间".into()); }
     if input.remind_at.is_some_and(|at| at == 0 || input.due_at.is_some_and(|due| at > due)) { return Err("自定义提醒日期不能晚于待办时间".into()); }
     if input.repeat != "none" && input.due_at.is_none() { return Err("重复待办需要日期和时间".into()); }
     if input.repeat_until.zip(input.due_at).is_some_and(|(until, due)| until < due) { return Err("结束重复日期不能早于待办日期".into()); }
@@ -241,7 +242,7 @@ fn todo_from_input(input: TodoInput, id: String) -> Todo {
         due_at: input.due_at, time_specified: input.time_specified, repeat: input.repeat, repeat_until: input.repeat_until,
         remind_before: input.remind_before, remind_method: input.remind_method,
         priority: input.priority, kind: input.kind, completed_at: None, last_reminded_at: None,
-        duration_minutes: input.duration_minutes, remind_offsets: input.remind_offsets, reminded_offsets: Vec::new(), remind_at: input.remind_at, reminded_custom: false }
+        duration_minutes: input.duration_minutes, reminder_minute: input.reminder_minute, remind_offsets: input.remind_offsets, reminded_offsets: Vec::new(), remind_at: input.remind_at, reminded_custom: false }
 }
 
 #[tauri::command]
@@ -428,7 +429,14 @@ fn process_todos(app: &tauri::AppHandle) {
         if let Some(due) = todo.due_at {
             if !todo.remind_offsets.is_empty() {
                 for offset in &todo.remind_offsets {
-                    let trigger = due.saturating_sub(*offset as u64 * 60_000);
+                    let trigger = if let Some(minutes) = todo.reminder_minute {
+                        use chrono::{Local, TimeZone};
+                        let Some(day) = Local.timestamp_millis_opt(due as i64).single()
+                            .and_then(|day| day.date_naive().checked_sub_days(chrono::Days::new(u64::from(*offset / 1440)))) else { continue };
+                        let Some(time) = day.and_hms_opt(u32::from(minutes / 60), u32::from(minutes % 60), 0) else { continue };
+                        let Some(at) = Local.from_local_datetime(&time).earliest() else { continue };
+                        at.timestamp_millis().max(0) as u64
+                    } else { due.saturating_sub(*offset as u64 * 60_000) };
                     if now >= trigger && now < trigger.saturating_add(86_400_000) && !todo.reminded_offsets.contains(offset) {
                         todo.reminded_offsets.push(*offset);
                         reminders.push(todo.title.clone());
@@ -589,7 +597,16 @@ pub fn run() {
             app.manage(NoteState { path, db: Mutex::new(db), note: Mutex::new(note), editing_todo: Mutex::new(None) });
             #[cfg(windows)] app.manage(shortcut::start(app.handle().clone(), click_through_shortcut));
             #[cfg(not(windows))] let _ = click_through_shortcut;
-            apply_window_layer(app.handle(), &window_layer).map_err(std::io::Error::other)?;
+            if apply_window_layer(app.handle(), &window_layer).is_err() {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    for _ in 0..60 {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let layer = handle.state::<NoteState>().note.lock().unwrap().window_layer.clone();
+                        if apply_window_layer(&handle, &layer).is_ok() { break; }
+                    }
+                });
+            }
             let ticker = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(2));
@@ -1004,7 +1021,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("easynote-db-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
         let mut note = Note::default();
-        let todo = Todo { id: "one".into(), title: "搬运物料".into(), memo: "主楼222".into(), due_at: Some(1_795_000_000_000), time_specified: true, repeat: "none".into(), repeat_until: None, remind_before: -1, remind_method: "app".into(), priority: "normal".into(), kind: "work".into(), completed_at: None, last_reminded_at: None, duration_minutes: 15, remind_offsets: vec![], reminded_offsets: vec![], remind_at: None, reminded_custom: false };
+        let todo = Todo { id: "one".into(), title: "搬运物料".into(), memo: "主楼222".into(), due_at: Some(1_795_000_000_000), time_specified: true, repeat: "none".into(), repeat_until: None, remind_before: -1, remind_method: "app".into(), priority: "normal".into(), kind: "work".into(), completed_at: None, last_reminded_at: None, duration_minutes: 15, reminder_minute: None, remind_offsets: vec![], reminded_offsets: vec![], remind_at: None, reminded_custom: false };
         note.todos.push(todo.clone());
         let path = folder.join("notes.json");
         write_note(&path, &note).unwrap();
@@ -1031,7 +1048,7 @@ mod tests {
     fn all_export_formats_write_real_documents() {
         let folder = std::env::temp_dir().join(format!("easynote-export-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
-        let todo = Todo { id: "one".into(), title: "搬运物料".into(), memo: "主楼222".into(), due_at: Some(1_795_000_000_000), time_specified: true, repeat: "none".into(), repeat_until: None, remind_before: -1, remind_method: "app".into(), priority: "normal".into(), kind: "work".into(), completed_at: None, last_reminded_at: None, duration_minutes: 15, remind_offsets: vec![], reminded_offsets: vec![], remind_at: None, reminded_custom: false };
+        let todo = Todo { id: "one".into(), title: "搬运物料".into(), memo: "主楼222".into(), due_at: Some(1_795_000_000_000), time_specified: true, repeat: "none".into(), repeat_until: None, remind_before: -1, remind_method: "app".into(), priority: "normal".into(), kind: "work".into(), completed_at: None, last_reminded_at: None, duration_minutes: 15, reminder_minute: None, remind_offsets: vec![], reminded_offsets: vec![], remind_at: None, reminded_custom: false };
         for (format, signature) in [("xlsx", b"PK".as_slice()), ("docx", b"PK".as_slice()), ("pdf", b"%PDF".as_slice())] {
             let opts = export::ExportOptions { format: format.into(), days: 0, kinds: vec!["work".into()], extras: vec!["priority".into()] };
             let path = folder.join(format!("history.{format}"));
@@ -1044,7 +1061,7 @@ mod tests {
     #[test]
     fn recent_export_excludes_future_and_older_due_dates() {
         let now = super::now_ms();
-        let base = Todo { id: "one".into(), title: "任务".into(), memo: String::new(), due_at: Some(now - 2 * 86_400_000), time_specified: true, repeat: "none".into(), repeat_until: None, remind_before: -1, remind_method: "app".into(), priority: "normal".into(), kind: "work".into(), completed_at: None, last_reminded_at: None, duration_minutes: 15, remind_offsets: vec![], reminded_offsets: vec![], remind_at: None, reminded_custom: false };
+        let base = Todo { id: "one".into(), title: "任务".into(), memo: String::new(), due_at: Some(now - 2 * 86_400_000), time_specified: true, repeat: "none".into(), repeat_until: None, remind_before: -1, remind_method: "app".into(), priority: "normal".into(), kind: "work".into(), completed_at: None, last_reminded_at: None, duration_minutes: 15, reminder_minute: None, remind_offsets: vec![], reminded_offsets: vec![], remind_at: None, reminded_custom: false };
         let mut future = base.clone(); future.id = "future".into(); future.due_at = Some(now + 86_400_000);
         let mut old = base.clone(); old.id = "old".into(); old.due_at = Some(now - 7 * 86_400_000);
         let options = export::ExportOptions { format: "xlsx".into(), days: 5, kinds: vec!["work".into()], extras: vec![] };

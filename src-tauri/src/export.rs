@@ -42,7 +42,7 @@ fn extra(todo: &Todo, v: &str) -> String { match v {
     "duration" => if todo.duration_minutes == 0 { "无".into() } else { format!("{} 分钟", todo.duration_minutes) },
     "priority" => priority(&todo.priority).into(),
     "reminder" => {
-        let mut parts: Vec<String> = todo.remind_offsets.iter().map(|v| format!("{} 天前", v / 1440)).collect();
+        let mut parts: Vec<String> = todo.remind_offsets.iter().map(|v| match todo.reminder_minute { Some(m) => format!("{} 天前 {:02}:{:02}",v/1440,m/60,m%60), None => format!("{} 天前",v/1440) }).collect();
         if let Some(at) = todo.remind_at { parts.push(format!("{} {}", date(Some(at)), time(Some(at), true))); }
         if parts.is_empty() && todo.remind_before >= 0 { parts.push(format!("{} 分钟前", todo.remind_before)); }
         parts.join("、")

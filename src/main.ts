@@ -162,13 +162,54 @@ window.addEventListener('beforeunload',()=>{if(saveTimer)void save()});
 setInterval(updateTime,30000);
 setInterval(renderTodos,60000);
 
-async function restoreWidth(){if(note.window_width){const current=await win.innerSize();const scale=await win.scaleFactor();await win.setSize(new LogicalSize(Math.min(2000,Math.max(200,note.window_width)),current.height/scale))}}
-async function restorePosition(){if(!note.position)return;const monitors=await availableMonitors();const size=await win.outerSize();const target=monitors.find(m=>m.name===note.position?.monitor)||monitors.find(m=>{const p=note.position!;return p.x>=m.position.x&&p.x<m.position.x+m.size.width&&p.y>=m.position.y&&p.y<m.position.y+m.size.height})||await currentMonitor();if(!target)return;const x=Math.min(Math.max(note.position.x,target.position.x),target.position.x+target.size.width-size.width);const y=Math.min(Math.max(note.position.y,target.position.y),target.position.y+target.size.height-size.height);await win.setPosition(new PhysicalPosition(x,y))}
-async function snap(){if(moving)return;moving=true;try{const pos=await win.outerPosition();const size=await win.outerSize();const monitors=await availableMonitors();const monitor=monitors.find(m=>pos.x>=m.position.x&&pos.x<m.position.x+m.size.width&&pos.y>=m.position.y&&pos.y<m.position.y+m.size.height)||await currentMonitor();if(!monitor)return;const left=monitor.position.x,top=monitor.position.y,right=left+monitor.size.width-size.width,bottom=top+monitor.size.height-size.height;const x=Math.abs(pos.x-left)<20?left:Math.abs(pos.x-right)<20?right:pos.x;const y=Math.abs(pos.y-top)<20?top:Math.abs(pos.y-bottom)<20?bottom:pos.y;if(x!==pos.x||y!==pos.y)await win.setPosition(new PhysicalPosition(x,y));note.position={x,y,monitor:monitor.name||undefined};saveSoon()}finally{moving=false}}
+async function fitDisplay(restore: boolean) {
+  if (moving) return;
+  moving = true;
+  try {
+    const displays = await availableMonitors();
+    const pos = (restore && note.position) || await win.outerPosition();
+    const size = await win.outerSize();
+    function overlap(m: typeof displays[number]) {
+      const {position:p,size:s}=m.workArea;
+      return Math.max(0,Math.min(pos.x+size.width,p.x+s.width)-Math.max(pos.x,p.x)) *
+        Math.max(0,Math.min(pos.y+size.height,p.y+s.height)-Math.max(pos.y,p.y));
+    }
+    const target = (restore && displays.find(m=>m.name===note.position?.monitor)) ||
+      displays.sort((a,b)=>overlap(b)-overlap(a))[0];
+    if (!target) return;
+    const area=target.workArea;
+    const width=Math.min(note.window_width ?? size.width / await win.scaleFactor(),area.size.width/target.scaleFactor,2000);
+    const pixels=Math.round(Math.max(200,width)*target.scaleFactor);
+    const right=area.position.x+Math.max(0,area.size.width-pixels);
+    const bottom=area.position.y+Math.max(0,area.size.height-size.height);
+    const x=Math.min(right,Math.max(area.position.x,pos.x));
+    const y=Math.min(bottom,Math.max(area.position.y,pos.y));
+    const destX=Math.abs(x-right)<20?right:Math.abs(x-area.position.x)<20?area.position.x:x;
+    const destY=Math.abs(y-bottom)<20?bottom:Math.abs(y-area.position.y)<20?area.position.y:y;
+    const live=await win.outerPosition();
+    if(live.x!==destX || live.y!==destY) await win.setPosition(new PhysicalPosition(destX,destY));
+    const inner=await win.innerSize();
+    if (Math.abs(inner.width-pixels)>1) await win.setSize(new LogicalSize(pixels/target.scaleFactor,inner.height/target.scaleFactor));
+    note.position={x:destX,y:destY,monitor:target.name||undefined};
+    saveSoon();
+  } finally {moving=false}
+}
+async function snap(){await fitDisplay(false)}
+async function watchDisplays(){
+  let previous=JSON.stringify(await availableMonitors());
+  window.setInterval(async()=>{
+    const current=JSON.stringify(await availableMonitors());
+    if(current!==previous){
+      await fitDisplay(true);
+      adjustWindowHeight();
+      previous=current;
+    }
+  },2000);
+}
 
 function showToast(message:string){toast.textContent=message;toast.hidden=false;window.setTimeout(()=>toast.hidden=true,8000)}
 async function beep(){if(note.mute_app||note.reminder_mode==='popup'||note.notification_volume===0)return;if(note.notification_tone==='custom'){try{const bytes=await invoke<number[]>('load_custom_sound');const url=URL.createObjectURL(new Blob([new Uint8Array(bytes)]));const player=new Audio(url);player.volume=note.notification_volume/100;player.onended=()=>URL.revokeObjectURL(url);player.onerror=()=>URL.revokeObjectURL(url);await player.play()}catch(error){console.error('提示音播放失败',error)}return}const audio=new AudioContext();const oscillator=audio.createOscillator();const gain=audio.createGain();const tones:Record<string,{frequency:number;wave:OscillatorType;duration:number}>={chime:{frequency:880,wave:'sine',duration:.3},bell:{frequency:660,wave:'triangle',duration:.55},soft:{frequency:520,wave:'sine',duration:.4}};const tone=tones[note.notification_tone]||tones.chime;oscillator.type=tone.wave;oscillator.frequency.value=tone.frequency;gain.gain.setValueAtTime(.15*note.notification_volume/100,audio.currentTime);gain.gain.exponentialRampToValueAtTime(.001,audio.currentTime+tone.duration);oscillator.connect(gain).connect(audio.destination);oscillator.start();oscillator.stop(audio.currentTime+tone.duration);oscillator.onended=()=>void audio.close();void audio.resume().catch(console.error)}
-async function init(){note=await loadNoteReady();await restoreWidth();render();await restorePosition();windowReady=true;adjustWindowHeight();await win.onMoved(()=>{window.setTimeout(()=>void snap(),120)});await win.onResized(({payload:size})=>{void win.scaleFactor().then(scale=>{const width=Math.round(size.width/scale);if(width>=200&&width<=2000&&width!==note.window_width){note.window_width=width;saveSoon()}})});await win.onFocusChanged(({payload:focused})=>{if(!focused){setEditing(false);return}focusChanged();void invoke<Note>('load_note').then(latest=>{note.opacity=latest.opacity;showOpacity(note.opacity);note.theme=latest.theme;stack.dataset.theme=note.theme;if(note.theme==='custom'&&!backgroundUrl)void refreshBackground();note.todos=latest.todos;note.show_todos=latest.show_todos;note.show_note=latest.show_note;note.reminder_sound=latest.reminder_sound;note.reminder_mode=latest.reminder_mode;note.mute_app=latest.mute_app;note.notification_volume=latest.notification_volume;note.notification_tone=latest.notification_tone;note.sort_order=latest.sort_order;showSections();renderTodos()})});await listen<Theme>('theme-changed',event=>{note.theme=event.payload;stack.dataset.theme=note.theme;if(note.theme==='custom'&&!backgroundUrl)void refreshBackground()});await listen('background-image-changed',()=>void refreshBackground());await listen<number>('opacity-changed',event=>{note.opacity=event.payload;showOpacity(note.opacity)});await listen<[boolean,boolean]>('visibility-changed',event=>{[note.show_todos,note.show_note]=event.payload;showSections()});await listen<[string,boolean]>('reminder-settings-changed',event=>{[note.reminder_mode,note.mute_app]=event.payload});await listen<[number,string]>('notification-sound-changed',event=>{[note.notification_volume,note.notification_tone]=event.payload});await listen<string>('sort-changed',event=>{note.sort_order=event.payload;renderTodos()});await listen('todos-changed',()=>void invoke<Note>('load_note').then(latest=>{note.todos=latest.todos;renderTodos()}));await listen<string>('todo-reminder',event=>{beep()});}
+async function init(){note=await loadNoteReady();render();await fitDisplay(true);void watchDisplays();windowReady=true;adjustWindowHeight();await win.onMoved(()=>{window.setTimeout(()=>void snap(),120)});await win.onResized(({payload:size})=>{void win.scaleFactor().then(scale=>{const width=Math.round(size.width/scale);if(width>=200&&width<=2000&&width!==note.window_width){note.window_width=width;saveSoon()}})});await win.onFocusChanged(({payload:focused})=>{if(!focused){setEditing(false);return}focusChanged();void invoke<Note>('load_note').then(latest=>{note.opacity=latest.opacity;showOpacity(note.opacity);note.theme=latest.theme;stack.dataset.theme=note.theme;if(note.theme==='custom'&&!backgroundUrl)void refreshBackground();note.todos=latest.todos;note.show_todos=latest.show_todos;note.show_note=latest.show_note;note.reminder_sound=latest.reminder_sound;note.reminder_mode=latest.reminder_mode;note.mute_app=latest.mute_app;note.notification_volume=latest.notification_volume;note.notification_tone=latest.notification_tone;note.sort_order=latest.sort_order;showSections();renderTodos()})});await listen<Theme>('theme-changed',event=>{note.theme=event.payload;stack.dataset.theme=note.theme;if(note.theme==='custom'&&!backgroundUrl)void refreshBackground()});await listen('background-image-changed',()=>void refreshBackground());await listen<number>('opacity-changed',event=>{note.opacity=event.payload;showOpacity(note.opacity)});await listen<[boolean,boolean]>('visibility-changed',event=>{[note.show_todos,note.show_note]=event.payload;showSections()});await listen<[string,boolean]>('reminder-settings-changed',event=>{[note.reminder_mode,note.mute_app]=event.payload});await listen<[number,string]>('notification-sound-changed',event=>{[note.notification_volume,note.notification_tone]=event.payload});await listen<string>('sort-changed',event=>{note.sort_order=event.payload;renderTodos()});await listen('todos-changed',()=>void invoke<Note>('load_note').then(latest=>{note.todos=latest.todos;renderTodos()}));await listen<string>('todo-reminder',event=>{beep()});}
 void init().catch(error=>{console.error(error);edited.textContent=`加载失败：${String(error).slice(0,80)}`});
 
 
